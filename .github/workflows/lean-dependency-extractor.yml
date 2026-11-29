@@ -1,1 +1,165 @@
 
+# ------------------------------------------------------------------
+# lean-dependency-extractor.yml
+ ------------------------------------------------------------------
+
+name: Lean Dependency Extractor
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: 'Lean repository to analyze (owner/repo)'
+        required: true
+        default: 'anthropics/formal-math'
+      target_branch:
+        description: 'Branch or tag (optional)'
+        required: false
+        default: 'main'
+      target_subdir:
+        description: 'Subdirectory to analyze (leave empty for the whole repo)'
+        required: false
+        default: 'vp-vnp'
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    # Raised above the default: building Lean/Mathlib projects can take a while.
+    timeout-minutes: 300
+
+    steps:
+      # 1) Clone the target repo (the proof we want to dissect).
+      - name: Clone target repository
+        run: |
+          git clone --depth 1 --branch "${{ github.event.inputs.target_branch }}" \
+            "https://github.com/${{ github.event.inputs.target_repo }}.git" target_repo
+
+      # 2) Install elan (the official Lean toolchain manager).
+      - name: Install elan (Lean toolchain manager)
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # 3) Resolve the working directory: subdir if given, repo root otherwise.
+      - name: Resolve working subdirectory
+        id: workdir
+        run: |
+          if [ -n "${{ github.event.inputs.target_subdir }}" ]; then
+            echo "path=target_repo/${{ github.event.inputs.target_subdir }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=target_repo" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 4) Build the way the project's own README documents:
+      #    `lake exe cache get` pulls precompiled Mathlib artifacts instead of
+      #    rebuilding from source (huge time saver), then `lake build`.
+      #    This can time out on large projects within the free GitHub Actions
+      #    budget — that's expected. The later steps (imports scan, PrintAxioms)
+      #    don't strictly require a fully green build.
+      - name: Fetch Mathlib cache and build (as documented in the repo's README)
+        working-directory: ${{ steps.workdir.outputs.path }}
+        continue-on-error: true
+        run: |
+          lake exe cache get || true
+          lake build || true
+
+      # 5) Run the project's own axiom-extraction script (PrintAxioms.lean).
+      #    This lives at anthropics/formal-math/vp-vnp/scripts/PrintAxioms.lean
+      #    and is the official tool the README points to for verifying which
+      #    axioms the proof actually relies on.
+      - name: Run the repo's own PrintAxioms script (if present)
+        working-directory: ${{ steps.workdir.outputs.path }}
+        continue-on-error: true
+        run: |
+          if [ -f scripts/PrintAxioms.lean ]; then
+            lake env lean scripts/PrintAxioms.lean | tee "$GITHUB_WORKSPACE/print_axioms_output.txt"
+          else
+            echo "scripts/PrintAxioms.lean not found in this subdirectory" \
+              | tee "$GITHUB_WORKSPACE/print_axioms_output.txt"
+          fi
+
+      # 6) Run the official comparator check if present (compares Statement.lean
+      #    against Challenge.lean and re-verifies with a second independent
+      #    checker, as the README documents).
+      - name: Run the repo's own comparator-check script (if present)
+        working-directory: ${{ steps.workdir.outputs.path }}
+        continue-on-error: true
+        run: |
+          OUT="$GITHUB_WORKSPACE/comparator_check_output.txt"
+          CANDIDATE1="$GITHUB_WORKSPACE/target_repo/.github/scripts/comparator-check.sh"
+          CANDIDATE2=".github/scripts/comparator-check.sh"
+          if [ -f "$CANDIDATE1" ]; then
+            bash "$CANDIDATE1" | tee "$OUT"
+          elif [ -f "$CANDIDATE2" ]; then
+            bash "$CANDIDATE2" | tee "$OUT"
+          else
+            echo "comparator-check.sh not found" | tee "$OUT"
+          fi
+
+      # 4) Extract every `import` from every .lean file (static scan, no build needed).
+      - name: Extract import statements (static text analysis)
+        working-directory: ${{ steps.workdir.outputs.path }}
+        run: |
+          echo "=== Import statements per file ===" > "$GITHUB_WORKSPACE/imports_raw.txt"
+          grep -rn "^import " --include="*.lean" . >> "$GITHUB_WORKSPACE/imports_raw.txt" || true
+
+          python3 - <<'EOF'
+import json, re, os
+
+imports_by_file = {}
+all_imports = set()
+
+for root, _, files in os.walk("."):
+    for f in files:
+        if f.endswith(".lean"):
+            path = os.path.join(root, f)
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    lines = fh.readlines()
+            except Exception:
+                continue
+            found = []
+            for line in lines:
+                m = re.match(r"^\s*import\s+([A-Za-z0-9_.]+)", line)
+                if m:
+                    found.append(m.group(1))
+                    all_imports.add(m.group(1))
+            if found:
+                imports_by_file[path] = found
+
+import os as _os
+ws = _os.environ.get("GITHUB_WORKSPACE", "..")
+
+with open(_os.path.join(ws, "imports_by_file.json"), "w") as out:
+    json.dump(imports_by_file, out, indent=2, ensure_ascii=False)
+
+with open(_os.path.join(ws, "all_imports_unique.json"), "w") as out:
+    json.dump(sorted(all_imports), out, indent=2, ensure_ascii=False)
+
+print(f"Files with imports: {len(imports_by_file)}")
+print(f"Unique imported modules: {len(all_imports)}")
+EOF
+
+      # 5) Enumerate top-level theorem/lemma declarations. This gives you an
+      #    index of names you can later feed into `#print axioms` manually.
+      - name: Extract top-level theorem/lemma names
+        working-directory: ${{ steps.workdir.outputs.path }}
+        run: |
+          grep -rnE "^(theorem|lemma)\s+[A-Za-z0-9_']+" --include="*.lean" . \
+            > "$GITHUB_WORKSPACE/theorems_and_lemmas.txt" || true
+          wc -l "$GITHUB_WORKSPACE/theorems_and_lemmas.txt"
+
+      # 6) Bundle all reports into a single artifact, downloadable from the Actions tab.
+      - name: Upload dependency report
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-dependency-report
+          path: |
+            imports_raw.txt
+            imports_by_file.json
+            all_imports_unique.json
+            theorems_and_lemmas.txt
+            print_axioms_output.txt
+            comparator_check_output.txt
+          if-no-files-found: warn
+          retention-days: 14
